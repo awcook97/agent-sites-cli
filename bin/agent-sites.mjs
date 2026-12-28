@@ -182,7 +182,7 @@ function collect(input) {
   }
   const hard = refused.filter((r) => !/skipped$/.test(r));
   if (hard.length) die(`refusing to publish; nothing was uploaded:\n  ` + hard.join("\n  ") + `\nRemove or move these files (this check has no override) and run again.`, 2);
-  if (!files.length) die("no files to publish");
+  if (!files.length) die("no files to publish in that directory. Put the page there first (for example index.html), then run: agent-sites publish DIR --name NAME");
   if (files.length > MAX_FILES) die(`too many files (${files.length}; limit ${MAX_FILES})`);
   const total = files.reduce((n, f) => n + f.buf.length, 0);
   if (total > MAX_BYTES) die(`total size ${(total / 1048576).toFixed(1)} MB exceeds ${MAX_BYTES / 1048576} MB`);
