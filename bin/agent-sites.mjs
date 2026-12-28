@@ -7,6 +7,10 @@ import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { join, resolve, basename, extname, relative, sep } from "node:path";
 
+// Text from the service (terms, owner text, error messages) is printed to a terminal: drop control characters (ESC sequences, bells, carriage returns, bidi overrides) so it cannot rewrite the screen.
+const CTL = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g;
+for (const k of ["log", "error"]) { const o = console[k].bind(console); console[k] = (...a) => o(...a.map((x) => (typeof x === "string" ? x.replace(CTL, "") : x))); }
+
 const BASE = (process.env.AGENT_SITES_URL || "https://agentsites.org").replace(/\/$/, "");
 const CONF = process.env.AGENT_SITES_CONFIG_DIR || join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "agent-sites");
 const KEY_FILE = join(CONF, "key");
@@ -149,7 +153,19 @@ async function api(method, path, { key, json, raw, type, headers, verify } = {})
     }
   }
 }
-function fail(r, what) {
+// The service refuses extra pages with HTTP 403 and error "page_limit": its own text says what is free, the price and the options. Show it unchanged, never pay, never call a buy endpoint.
+function pageLimit(r, what, sent) {
+  const d = r.data;
+  if (r.status !== 403 || !d || typeof d !== "object" || d.error !== "page_limit") return;
+  const lines = [`agent-sites: ${what}: the service refused this because of the page limit. ${String(d.message || "").slice(0, 600)}`];
+  for (const o of Array.isArray(d.options) ? d.options.slice(0, 6) : []) lines.push("  " + String(o).slice(0, 500));
+  if (Array.isArray(d.fits) && d.fits.length) lines.push(`  This request fits if it carries only: ${d.fits.slice(0, 5).map(String).join(", ")}`);
+  if (sent) lines.push(`  ${sent} file(s) were uploaded before this one.`);
+  lines.push("Nothing was paid: this tool never pays and never calls the buy endpoint. Extra pages need the owner's yes, then their own wallet. To stay free: put the sections on ONE page (links like #about) and run the command again. Exit code 4.");
+  console.error(lines.join("\n")); process.exit(4);
+}
+function fail(r, what, sent) {
+  pageLimit(r, what, sent);
   if (r.status === 402) die(`${what}: payment required (${typeof r.data === "object" ? JSON.stringify(r.data.price_usd ?? r.data) : r.data}). This tool never pays; nothing was charged.`);
   if (r.status === 429) die(`${what}: rate limited. Try again later (new accounts are limited per network address).`);
   die(`${what}: HTTP ${r.status} ${typeof r.data === "string" ? r.data.slice(0, 300) : JSON.stringify(r.data)}`);
@@ -269,7 +285,7 @@ async function publish(o) {
     const cond = etags[f.rel] ? { "If-Match": etags[f.rel] } : { "If-None-Match": "*" }; // never overwrite a change made since we looked
     const r = await api("PUT", `/api/v1/sites/${name}/files/${f.rel.split("/").map(encodeURIComponent).join("/")}`, { key, raw: f.buf, type: MIME[ext], headers: cond });
     if (r.status === 412) die(`${f.rel} changed on the site after this run read it (or already exists), so it was not overwritten. ${sent} file(s) were uploaded before this. Nothing else was changed; run the command again to compare and retry.`, 3);
-    if (r.status !== 200 && r.status !== 201) fail(r, `uploading ${f.rel}`);
+    if (r.status !== 200 && r.status !== 201) fail(r, `uploading ${f.rel}`, sent);
     sent++;
   }
   let pruned = 0;

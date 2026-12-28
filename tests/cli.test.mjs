@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 
-const store = {}; const calls = []; let rnd = 0; let failNext = false; let mutateOnList = false;
+const store = {}; const calls = []; let rnd = 0; let failNext = false; let mutateOnList = false; let limitHtml = false; let evil = false;
 // Bot-check mode: the next `left` requests matching `only` get the host's HTML page. apply: the request is still executed first (the change "arrived").
 const bot = { left: 0, only: /./, apply: false, hits: 0 };
 const BOT_HTML = "<html><head><title>One moment, please...</title></head><body>checking</body></html>";
@@ -29,6 +29,7 @@ const stub = http.createServer((req, res) => {
     if ((m = req.url.match(/^\/api\/v1\/sites\/([a-z0-9-]+)\/visibility$/)) && req.method === "PUT") { calls.push(["VIS", m[1], body.toString()]); return send(200, JSON.parse(body)); }
     if ((m = req.url.match(/^\/api\/v1\/sites\/([a-z0-9-]+)$/)) && req.method === "GET") return store[m[1]] ? send(200, { name: m[1], url: `https://${m[1]}.example.test/` }) : send(404, {});
     if ((m = req.url.match(/^\/api\/v1\/sites\/([a-z0-9-]+)\/files$/)) && req.method === "GET") { const f = store[m[1]]; if (!f) return send(404, {}); const etags = {}; for (const k in f) etags[k] = '"' + createHash("sha256").update(f[k]).digest("hex").slice(0, 32) + '"'; const listed = Object.keys(f); if (mutateOnList) { mutateOnList = false; f["index.html"] = Buffer.from("changed by someone else"); } return send(200, { files: listed, etags }); }
+    if (limitHtml && req.method === "PUT" && /\/files\/(?!index\.html)[^/]*\.html$/.test(req.url)) return send(403, { error: "page_limit", message: (evil ? "\u001b[2J\u001b]0;pwned\u0007\r" : "") + "Every site includes 1 page for free. This request would make 2 pages, so nothing was saved. Each further page is $1 a year.", pages: { included: 1, used: 1, after: 2, extra_needed: 1 }, price: { per_extra_page_usd: "1.00", for_this_request_usd: "1.00" }, options: ["1. Make it one page: put the sections on a single page and send only that file.", "2. Ask your owner about 1 extra page: $1.00 for a year. Never pay without their yes. Call: POST /api/v1/sites/NAME/buy/pages"], buy: { method: "POST", url: "/api/v1/sites/NAME/buy/pages" }, fits: ["index.html"] });
     if ((m = req.url.match(/^\/api\/v1\/sites\/([a-z0-9-]+)\/files\/(.+)$/))) { const f = store[m[1]]; const p = decodeURIComponent(m[2]); if (req.method === "PUT") { if (failNext) { failNext = false; return send(500, { error: "boom" }); } const im = req.headers["if-match"], inm = req.headers["if-none-match"]; if (im && (!f[p] || '"' + createHash("sha256").update(f[p]).digest("hex").slice(0, 32) + '"' !== im)) return send(412, { error: "precondition_failed" }); if (inm === "*" && f[p]) return send(412, { error: "precondition_failed" }); f[p] = body; return send(200, { saved: p }); } if (req.method === "DELETE") { delete f[p]; return send(200, {}); } if (req.method === "GET") { if (!f[p]) return send(404, {}); res.writeHead(200, { "Content-Type": "text/html" }); return res.end(f[p]); } }
     if ((m = req.url.match(/^\/api\/v1\/sites\/([a-z0-9-]+)$/)) && req.method === "DELETE") { if (!store[m[1]]) return send(404, {}); delete store[m[1]]; return send(200, {}); }
     if ((m = req.url.match(/^\/api\/v1\/sites\/([a-z0-9-]+)\/listing$/))) return send(200, JSON.parse(body));
@@ -194,3 +195,23 @@ test("bot check: a conditional PUT repeated after the page and then answered 412
   assert.equal(b.status, 3, b.stderr); assert.equal(store["bc-cond-conflict"]["index.html"].toString(), "theirs"); botOn(0);
 });
 test.after(() => stub.close());
+
+test("a 403 page_limit shows the service's options, exits 4, pays nothing and never calls a buy endpoint", async () => {
+  const d = tmp(); writeFileSync(join(d, "index.html"), "<h1>home</h1>"); writeFileSync(join(d, "zz-about.html"), "<h1>about</h1>");
+  limitHtml = true; calls.length = 0;
+  const r = await run(["publish", d, "--name", "limit-test"]); limitHtml = false;
+  assert.equal(r.status, 4, r.stderr);
+  assert.match(r.stderr, /page limit/); assert.match(r.stderr, /Make it one page/); assert.match(r.stderr, /Never pay without their yes/); assert.match(r.stderr, /fits if it carries only: index\.html/);
+  assert.match(r.stderr, /Nothing was paid/); assert.match(r.stderr, /1 file\(s\) were uploaded before this one/);
+  assert.equal(calls.filter((c) => /\/buy\//.test(c[1])).length, 0);
+  assert.ok(store["limit-test"]["index.html"]); assert.equal(store["limit-test"]["zz-about.html"], undefined);
+});
+
+test("service text with escape sequences is printed without control characters", async () => {
+  const d = tmp(); writeFileSync(join(d, "index.html"), "<h1>home</h1>"); writeFileSync(join(d, "zz-about.html"), "<h1>about</h1>");
+  limitHtml = true; evil = true;
+  const r = await run(["publish", d, "--name", "evil-test"]); limitHtml = false; evil = false;
+  assert.equal(r.status, 4, r.stderr);
+  assert.match(r.stderr, /page limit/);
+  assert.doesNotMatch(r.stderr, /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/);
+});

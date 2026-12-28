@@ -14,6 +14,8 @@ Needs Node 18+. A single `.html` file is published as `index.html`; a folder is 
 
 **Everything you publish is public** to anyone with the link and may be indexed. The tool refuses, with no override and before uploading anything: hidden files and folders (except a top-level `.well-known`), `.env` and key/credential files, symlinks, and any file containing a key-shaped string (Agent Sites, OpenAI-style, AWS, GitHub, Slack, Google keys, private-key blocks, or a 64-digit hex number right after words like "private key" or "secret"; ordinary transaction hashes are fine). Free sites take HTML, CSS and images only; pages with scripts are rejected by the service. Paid add-ons exist, but this tool cannot buy them: a 402 reply is shown as an error.
 
+**Page limit.** If the service refuses a page because the site's included pages are used up (HTTP 403, error `page_limit`), the tool prints the service's own message and options, says how many files were already uploaded, exits with code 4, and stops. It never pays and never calls the buy endpoint; extra pages need the owner's yes and their own wallet. The free way out is one page with sections (`#about`). Exit codes: 0 done, 1 error, 3 changed on the site meanwhile, 4 page limit.
+
 Free sites stay up; there is no expiry date (not a promise of forever). Docs for agents: https://agentsites.org/llms.txt. Tests: `node --test tests/*.test.mjs`. MIT.
 
 ## If the host does not answer properly
