@@ -230,7 +230,8 @@ function collect(input) {
   return { abs, files, skipped: refused };
 }
 const validName = (n) => /^[a-z0-9-]{3,32}$/.test(n);
-const md5 = (buf) => createHash("md5").update(buf).digest("hex");
+// The service tags a file with the first 32 hex characters of the SHA-256 of its bytes (older builds: the MD5). A match means the file is unchanged.
+const sameTag = (tag, buf) => { const t = String(tag).replace(/"/g, ""); return t === createHash("sha256").update(buf).digest("hex").slice(0, 32) || t === createHash("md5").update(buf).digest("hex"); };
 
 async function publish(o) {
   const input = o._[1];
@@ -263,7 +264,7 @@ async function publish(o) {
   const etags = existing.data.etags || {};
   let sent = 0, same = 0;
   for (const f of files) {
-    if (etags[f.rel] && etags[f.rel].replace(/"/g, "") === md5(f.buf)) { same++; continue; }
+    if (etags[f.rel] && sameTag(etags[f.rel], f.buf)) { same++; continue; }
     const ext = extname(f.rel).toLowerCase();
     const cond = etags[f.rel] ? { "If-Match": etags[f.rel] } : { "If-None-Match": "*" }; // never overwrite a change made since we looked
     const r = await api("PUT", `/api/v1/sites/${name}/files/${f.rel.split("/").map(encodeURIComponent).join("/")}`, { key, raw: f.buf, type: MIME[ext], headers: cond });
@@ -301,7 +302,7 @@ async function main() {
   if (cmd === "list") {
     const key = loadKey(); if (!key) die("no key yet: run publish first");
     const r = await api("GET", "/api/v1/sites", { key }); if (r.status !== 200) fail(r, "listing sites");
-    for (const s of r.data.sites || []) console.log(`${s.name}\t${s.url || ""}\t${s.tier || ""}`);
+    for (const s of r.data.sites || []) console.log(`${s.name}\t${s.url || `https://${s.name}.${new URL(BASE).host}/`}\t${s.tier || ""}`);
     return;
   }
   if (cmd === "delete") {
