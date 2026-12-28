@@ -9,18 +9,28 @@ import { join } from "node:path";
 import { createHash } from "node:crypto";
 
 const store = {}; const calls = []; let rnd = 0; let failNext = false; let mutateOnList = false;
+// Bot-check mode: the next `left` requests matching `only` get the host's HTML page. apply: the request is still executed first (the change "arrived").
+const bot = { left: 0, only: /./, apply: false, hits: 0 };
+const BOT_HTML = "<html><head><title>One moment, please...</title></head><body>checking</body></html>";
 const stub = http.createServer((req, res) => {
   const chunks = []; req.on("data", (c) => chunks.push(c));
   req.on("end", () => {
     const body = Buffer.concat(chunks); calls.push([req.method, req.url, req.headers.authorization]);
-    const send = (c, o) => { res.writeHead(c, { "Content-Type": "application/json" }); res.end(JSON.stringify(o)); };
+    let send = (c, o) => { res.writeHead(c, { "Content-Type": "application/json" }); res.end(JSON.stringify(o)); };
+    if (bot.left > 0 && bot.only.test(req.method + " " + req.url)) {
+      bot.left--; bot.hits++; if (bot.after) bot.after();
+      const page = () => { res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }); res.end(BOT_HTML); };
+      if (!bot.apply) return page();
+      send = page;
+    }
     let m;
     if (req.url === "/api/v1/accounts") { const j = body.length ? JSON.parse(body) : {}; return send(201, { api_key: "as_" + "ab".repeat(24), ...(j.recovery ? { recovery_code: "rc_" + "cd".repeat(12) } : {}) }); }
     if (req.method === "POST" && req.url === "/api/v1/sites") { const j = JSON.parse(body); calls.push(["BODY", JSON.stringify(j)]); const n = j.name || "rnd" + "x".repeat(17) + (++rnd); if (store[n]) return send(409, { error: "taken" }); store[n] = {}; return send(201, { name: n, url: `https://${n}.example.test/` }); }
     if ((m = req.url.match(/^\/api\/v1\/sites\/([a-z0-9-]+)\/visibility$/)) && req.method === "PUT") { calls.push(["VIS", m[1], body.toString()]); return send(200, JSON.parse(body)); }
     if ((m = req.url.match(/^\/api\/v1\/sites\/([a-z0-9-]+)$/)) && req.method === "GET") return store[m[1]] ? send(200, { name: m[1], url: `https://${m[1]}.example.test/` }) : send(404, {});
     if ((m = req.url.match(/^\/api\/v1\/sites\/([a-z0-9-]+)\/files$/)) && req.method === "GET") { const f = store[m[1]]; if (!f) return send(404, {}); const etags = {}; for (const k in f) etags[k] = '"' + createHash("md5").update(f[k]).digest("hex") + '"'; const listed = Object.keys(f); if (mutateOnList) { mutateOnList = false; f["index.html"] = Buffer.from("changed by someone else"); } return send(200, { files: listed, etags }); }
-    if ((m = req.url.match(/^\/api\/v1\/sites\/([a-z0-9-]+)\/files\/(.+)$/))) { const f = store[m[1]]; const p = decodeURIComponent(m[2]); if (req.method === "PUT") { if (failNext) { failNext = false; return send(500, { error: "boom" }); } const im = req.headers["if-match"], inm = req.headers["if-none-match"]; if (im && (!f[p] || '"' + createHash("md5").update(f[p]).digest("hex") + '"' !== im)) return send(412, { error: "precondition_failed" }); if (inm === "*" && f[p]) return send(412, { error: "precondition_failed" }); f[p] = body; return send(200, { saved: p }); } if (req.method === "DELETE") { delete f[p]; return send(200, {}); } }
+    if ((m = req.url.match(/^\/api\/v1\/sites\/([a-z0-9-]+)\/files\/(.+)$/))) { const f = store[m[1]]; const p = decodeURIComponent(m[2]); if (req.method === "PUT") { if (failNext) { failNext = false; return send(500, { error: "boom" }); } const im = req.headers["if-match"], inm = req.headers["if-none-match"]; if (im && (!f[p] || '"' + createHash("md5").update(f[p]).digest("hex") + '"' !== im)) return send(412, { error: "precondition_failed" }); if (inm === "*" && f[p]) return send(412, { error: "precondition_failed" }); f[p] = body; return send(200, { saved: p }); } if (req.method === "DELETE") { delete f[p]; return send(200, {}); } if (req.method === "GET") { if (!f[p]) return send(404, {}); res.writeHead(200, { "Content-Type": "text/html" }); return res.end(f[p]); } }
+    if ((m = req.url.match(/^\/api\/v1\/sites\/([a-z0-9-]+)$/)) && req.method === "DELETE") { if (!store[m[1]]) return send(404, {}); delete store[m[1]]; return send(200, {}); }
     if ((m = req.url.match(/^\/api\/v1\/sites\/([a-z0-9-]+)\/listing$/))) return send(200, JSON.parse(body));
     if (req.url.endsWith("/402")) return send(402, { price_usd: "5.00" });
     send(404, {});
@@ -117,5 +127,70 @@ test("a 412 stops with a clear message and overwrites nothing", async () => {
   const r = await run(["publish", d]);
   assert.equal(r.status, 3); assert.match(r.stderr, /changed on the site after this run read it/);
   assert.equal(store["etag-test"]["index.html"].toString(), "changed by someone else");
+});
+
+// --- bot check page handling ---
+const BASE1 = { AGENT_SITES_RETRY_BASE_MS: "1" };
+const botOn = (left, only = /./, apply = false) => { Object.assign(bot, { left, only, apply, hits: 0, after: null }); };
+const fresh = () => mkdtempSync(join(tmpdir(), "as-cfg-bc-"));
+const countCalls = (re) => calls.filter((c) => re.test(c[0] + " " + c[1])).length;
+
+test("bot check: a few HTML answers are retried (with progress on stderr), then the call succeeds; new account is repeated safely", async () => {
+  const d = tmp(); writeFileSync(join(d, "index.html"), "bc1"); const c2 = fresh();
+  botOn(3); calls.length = 0;
+  const r = await run(["publish", d, "--name", "bc-retry-test"], { ...BASE1, AGENT_SITES_CONFIG_DIR: c2 });
+  assert.equal(r.status, 0, r.stderr); assert.equal(bot.hits, 3);
+  assert.match(r.stderr, /bot check page received, waiting \d+ s \(try 2 of 5\)/);
+  assert.equal(countCalls(/^POST \/api\/v1\/accounts$/), 4); assert.ok(existsSync(join(c2, "key")));
+  assert.equal(store["bc-retry-test"]["index.html"].toString(), "bc1");
+});
+test("bot check: HTML every time stops after exactly 5 tries with the message and exit code 4", async () => {
+  botOn(99, /^GET \/api\/v1\/sites$/); calls.length = 0;
+  const r = await run(["list"], { ...BASE1, AGENT_SITES_API_KEY: "k" });
+  assert.equal(r.status, 4); assert.equal(bot.hits, 5); assert.equal(countCalls(/^GET \/api\/v1\/sites$/), 5);
+  assert.match(r.stderr, /One moment, please/); assert.match(r.stderr, /does not try to solve or bypass/);
+  botOn(0);
+});
+test("bot check: POST /sites that arrived despite the page is verified with GET and not repeated", async () => {
+  const d = tmp(); writeFileSync(join(d, "index.html"), "bc2"); botOn(1, /^POST \/api\/v1\/sites$/, true); calls.length = 0;
+  const r = await run(["publish", d, "--name", "bc-arrived-test"], { ...BASE1, AGENT_SITES_API_KEY: "k" });
+  assert.equal(r.status, 0, r.stderr); assert.equal(countCalls(/^POST \/api\/v1\/sites$/), 1); assert.ok(countCalls(/^GET \/api\/v1\/sites\/bc-arrived-test$/) >= 1);
+  assert.equal(store["bc-arrived-test"]["index.html"].toString(), "bc2");
+});
+test("bot check: POST /sites that did not arrive is repeated after the GET says 404; if it never gets through, stop with exit 4 after 5 POSTs", async () => {
+  const d = tmp(); writeFileSync(join(d, "index.html"), "bc3"); botOn(1, /^POST \/api\/v1\/sites$/); calls.length = 0;
+  const r = await run(["publish", d, "--name", "bc-missing-test"], { ...BASE1, AGENT_SITES_API_KEY: "k" });
+  assert.equal(r.status, 0, r.stderr); assert.equal(countCalls(/^POST \/api\/v1\/sites$/), 2);
+  const e = tmp(); writeFileSync(join(e, "index.html"), "bc3"); botOn(99, /^POST \/api\/v1\/sites$/); calls.length = 0;
+  const s = await run(["publish", e, "--name", "bc-never-test"], { ...BASE1, AGENT_SITES_API_KEY: "k" });
+  assert.equal(s.status, 4); assert.equal(countCalls(/^POST \/api\/v1\/sites$/), 5); assert.equal(store["bc-never-test"], undefined); botOn(0);
+});
+test("bot check: DELETE verifies with GET first (404 = done, 200 = repeat)", async () => {
+  store["bc-del-a"] = {}; botOn(1, /^DELETE /, true); calls.length = 0; // the delete arrived
+  const a = await run(["delete", "bc-del-a", "--yes"], { ...BASE1, AGENT_SITES_API_KEY: "k" });
+  assert.equal(a.status, 0, a.stderr); assert.equal(countCalls(/^DELETE /), 1); assert.equal(store["bc-del-a"], undefined);
+  store["bc-del-b"] = {}; botOn(1, /^DELETE /, false); calls.length = 0; // the delete did not arrive
+  const b = await run(["delete", "bc-del-b", "--yes"], { ...BASE1, AGENT_SITES_API_KEY: "k" });
+  assert.equal(b.status, 0, b.stderr); assert.equal(countCalls(/^DELETE /), 2); assert.equal(store["bc-del-b"], undefined); botOn(0);
+});
+test("bot check: a JSON 404/500 is a real answer and is not retried", async () => {
+  botOn(0); calls.length = 0;
+  const r = await run(["delete", "no-such-site", "--yes"], { ...BASE1, AGENT_SITES_API_KEY: "k" });
+  assert.equal(r.status, 1); assert.match(r.stderr, /HTTP 404/); assert.equal(countCalls(/^DELETE /), 1);
+  const d = tmp(); writeFileSync(join(d, "index.html"), "x"); failNext = true; calls.length = 0;
+  const s = await run(["publish", d, "--name", "bc-500-test"], { ...BASE1, AGENT_SITES_API_KEY: "k" });
+  assert.equal(s.status, 1); assert.match(s.stderr, /HTTP 500/); assert.equal(countCalls(/^PUT .*index\.html$/), 1); assert.doesNotMatch(s.stderr, /bot check/);
+});
+test("bot check: a conditional PUT repeated after the page and then answered 412 is success when the file matches, a conflict when not", async () => {
+  const d = tmp(); writeFileSync(join(d, "index.html"), "bc-mine");
+  botOn(1, /^PUT .*index\.html$/, true); calls.length = 0; // first PUT landed, the repeat gets 412 (If-None-Match: *)
+  const a = await run(["publish", d, "--name", "bc-cond-ok"], { ...BASE1, AGENT_SITES_API_KEY: "k" });
+  assert.equal(a.status, 0, a.stderr); assert.equal(countCalls(/^PUT .*index\.html$/), 2); assert.equal(store["bc-cond-ok"]["index.html"].toString(), "bc-mine");
+  // page, and meanwhile someone else changes the file: the repeat gets 412, the file differs, so it is a conflict and nothing is overwritten
+  const e = tmp(); writeFileSync(join(e, "index.html"), "bc-mine"); store["bc-cond-conflict"] = { "index.html": Buffer.from("old") };
+  const cfgE = fresh(); writeFileSync(join(cfgE, "sites.json"), JSON.stringify({ [e]: "bc-cond-conflict" }));
+  botOn(1, /^PUT .*index\.html$/); bot.after = () => { store["bc-cond-conflict"]["index.html"] = Buffer.from("theirs"); };
+  const b = await run(["publish", e], { ...BASE1, AGENT_SITES_API_KEY: "k", AGENT_SITES_CONFIG_DIR: cfgE });
+  assert.equal(b.status, 3, b.stderr); assert.equal(store["bc-cond-conflict"]["index.html"].toString(), "theirs"); botOn(0);
 });
 test.after(() => stub.close());

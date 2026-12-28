@@ -53,17 +53,61 @@ function parseArgs(argv) {
   return o;
 }
 
-async function api(method, path, { key, json, raw, type, headers } = {}) {
+// --- Bot check handling ---------------------------------------------------------------------------------------
+// The host sometimes answers an API call with its own bot-check page (HTTP 200, text/html, "One moment, please...").
+// That is not the API and not a success. We wait and retry where that is safe; we never try to solve or bypass it.
+const TRIES = 5; // first try + 4 retries, waiting about 2, 4, 8, 16 s (+ up to 25% jitter); base = AGENT_SITES_RETRY_BASE_MS
+const BOT_MSG = `The host's bot check page ("One moment, please...") answered instead of the Agent Sites API, so the call did not run (or its result is unknown). This depends on the network address of the caller and usually clears. Wait a few minutes and try again. This client does not try to solve or bypass the check.`;
+class BotCheckError extends Error { constructor(extra) { super(BOT_MSG + (extra ? " " + extra : "")); this.exitCode = 4; } }
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+function isBotCheck(res, path, method, text) {
+  if (!(res.headers.get("content-type") || "").includes("text/html")) return false;
+  if (/<title>\s*One moment, please/i.test(text)) return true;
+  const rawFile = method === "GET" && /^\/api\/v1\/sites\/[^/]+\/files\/./.test(path); // file content may legitimately be HTML
+  if (rawFile || !path.startsWith("/api/")) return false;
+  try { JSON.parse(text); return false; } catch { return true; }
+}
+async function once(method, path, h, body) {
+  let res;
+  try { res = await fetch(BASE + path, { method, headers: h, body }); } catch (e) { die(`cannot reach ${BASE}: ${e.message}`); }
+  const buf = Buffer.from(await res.arrayBuffer()), text = buf.toString("utf8");
+  let data; try { data = JSON.parse(text); } catch { data = text; }
+  return { status: res.status, data, buf, bot: isBotCheck(res, path, method, text) };
+}
+
+// opts: key, json, raw, type, headers; verify: async () => a finished reply if the change already arrived (else null)
+// An unconditional write is never repeated blindly: after a bot check we wait, ask verify(), and repeat only if it says the change is missing.
+async function api(method, path, { key, json, raw, type, headers, verify } = {}) {
   const h = { ...(headers || {}) };
   if (key) h.Authorization = `Bearer ${key}`;
   let body;
   if (json !== undefined) { body = JSON.stringify(json); h["Content-Type"] = "application/json"; }
   if (raw !== undefined) { body = raw; h["Content-Type"] = type || "application/octet-stream"; }
-  let res;
-  try { res = await fetch(BASE + path, { method, headers: h, body }); } catch (e) { die(`cannot reach ${BASE}: ${e.message}`); }
-  const text = await res.text();
-  let data; try { data = JSON.parse(text); } catch { data = text; }
-  return { status: res.status, data };
+  const conditional = !!(h["If-Match"] || h["If-None-Match"]);
+  const safe = method === "GET" || method === "HEAD" || conditional || (method === "POST" && path === "/api/v1/accounts");
+  const base = Number(process.env.AGENT_SITES_RETRY_BASE_MS ?? 2000);
+  let sawBot = false;
+  for (let n = 1; ; n++) {
+    const r = await once(method, path, h, body);
+    if (!r.bot) {
+      // A repeated conditional PUT that now gets 412 may mean our first try did land: compare the stored file with ours.
+      if (sawBot && r.status === 412 && method === "PUT" && raw !== undefined) {
+        const g = await api("GET", path, { key });
+        if (g.status === 200 && Buffer.compare(g.buf, Buffer.from(raw)) === 0) return { status: 200, data: { saved: true }, buf: Buffer.alloc(0) };
+      }
+      return r;
+    }
+    sawBot = true;
+    if (n === TRIES) throw new BotCheckError(safe || method === "GET" ? "" : "The outcome of this change is unknown; list the site's files (agent-sites publish again, or GET /api/v1/sites/NAME/files) to see what arrived.");
+    const wait = Math.round(base * 2 ** (n - 1) * (1 + Math.random() * 0.25));
+    console.error(`agent-sites: bot check page received, waiting ${Math.round(wait / 1000)} s (try ${n + 1} of ${TRIES})`);
+    await sleep(wait);
+    if (!safe) {
+      const done = verify ? await verify() : null;
+      if (done) return done;
+      if (!verify) throw new BotCheckError("This change is not repeated automatically and its outcome is unknown; check the site's files (agent-sites list, or GET /api/v1/sites/NAME/files), then run the command again if needed.");
+    }
+  }
 }
 function fail(r, what) {
   if (r.status === 402) die(`${what}: payment required (${typeof r.data === "object" ? JSON.stringify(r.data.price_usd ?? r.data) : r.data}). This tool never pays; nothing was charged.`);
@@ -166,7 +210,9 @@ async function publish(o) {
   if (!sites[abs] || o.name) {
     // No name given: let the service pick a long random one (a name taken from the file name would give it away).
     const body = { ...(name ? { name } : { hard_to_guess_name: true }), ...(o.unlisted ? { unlisted: true } : {}) };
-    const r = await api("POST", "/api/v1/sites", { key, json: body });
+    // After a bot check we look (GET) before creating again: 200 = the first POST arrived, 404 = repeat it.
+    const verify = name ? async () => { const g = await api("GET", `/api/v1/sites/${name}`, { key }); return g.status === 200 ? { status: 201, data: g.data } : null; } : null;
+    const r = await api("POST", "/api/v1/sites", { key, json: body, verify });
     if (r.status === 201 || r.status === 200) { url = r.data.url; name = r.data.name || name; sites[abs] = name; saveSites(sites); } // remember it before uploading anything
     else if (r.status === 409 && sites[abs] === name) url = null; // already ours
     else if (r.status === 409) die(`the name "${name}" is taken (or already yours from another folder). Use --name with another name.`);
@@ -222,10 +268,12 @@ async function main() {
     const name = o._[1]; if (!name) die("usage: agent-sites delete NAME --yes");
     if (!o.yes) die(`this deletes ${name} and all its files. Run again with --yes to confirm.`);
     const key = loadKey(); if (!key) die("no key yet");
-    const r = await api("DELETE", `/api/v1/sites/${name}`, { key }); if (r.status !== 200) fail(r, "deleting the site");
+    // After a bot check: GET first. 404 = already deleted, 200 = repeat the DELETE.
+    const verify = async () => (await api("GET", `/api/v1/sites/${name}`, { key })).status === 404 ? { status: 200, data: {} } : null;
+    const r = await api("DELETE", `/api/v1/sites/${name}`, { key, verify }); if (r.status !== 200) fail(r, "deleting the site");
     const sites = readSites(); for (const k of Object.keys(sites)) if (sites[k] === name) delete sites[k]; saveSites(sites);
     return console.log(`deleted ${name}`);
   }
   die(`unknown command "${cmd}". Try: agent-sites help`);
 }
-main().catch((e) => die(e.message));
+main().catch((e) => die(e.message, e.exitCode || 1));
