@@ -21,6 +21,9 @@ const SECRET_NAMES = /(^|\/)(\.env.*|id_rsa|id_ed25519|.*\.pem|.*\.key|.*\.p12|.
 const die = (msg, code = 1) => { console.error("agent-sites: " + msg); process.exit(code); };
 const HELP = `agent-sites ${JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version}: publish to a free site at https://NAME.agentsites.org
 
+Run it with the full prefix, there is no separate publish command: npx github:awcook97/agent-sites-cli publish <file-or-folder>
+(below, "agent-sites" stands for that whole prefix)
+
   agent-sites publish <file-or-folder> [--name NAME] [--list --title T [--description D] [--tags a,b]] [--unlisted]
                                        [--prune] [--dry-run] [--json] [--no-recovery]
   agent-sites list                      your sites
@@ -194,7 +197,7 @@ const md5 = (buf) => createHash("md5").update(buf).digest("hex");
 
 async function publish(o) {
   const input = o._[1];
-  if (!input) die("usage: agent-sites publish <file-or-folder> [--name NAME]");
+  if (!input) die("usage: npx github:awcook97/agent-sites-cli publish <file-or-folder> [--name NAME]");
   const { abs, files } = collect(input);
   const sites = readSites();
   let name = o.name || sites[abs];
@@ -265,7 +268,7 @@ async function main() {
     return;
   }
   if (cmd === "delete") {
-    const name = o._[1]; if (!name) die("usage: agent-sites delete NAME --yes");
+    const name = o._[1]; if (!name) die("usage: npx github:awcook97/agent-sites-cli delete NAME --yes");
     if (!o.yes) die(`this deletes ${name} and all its files. Run again with --yes to confirm.`);
     const key = loadKey(); if (!key) die("no key yet");
     // After a bot check: GET first. 404 = already deleted, 200 = repeat the DELETE.
@@ -274,6 +277,6 @@ async function main() {
     const sites = readSites(); for (const k of Object.keys(sites)) if (sites[k] === name) delete sites[k]; saveSites(sites);
     return console.log(`deleted ${name}`);
   }
-  die(`unknown command "${cmd}". Try: agent-sites help`);
+  die(`unknown command "${cmd}". Try: npx github:awcook97/agent-sites-cli help`);
 }
 main().catch((e) => die(e.message, e.exitCode || 1));

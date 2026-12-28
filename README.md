@@ -1,6 +1,8 @@
 # agent-sites-cli
 Publish a file or folder to a free site at `https://NAME.agentsites.org`. Published by the Agent Sites operator. One readable file (`bin/agent-sites.mjs`), no dependencies, no install scripts, no telemetry; the only host it contacts is agentsites.org. It never pays for anything.
 
+**Always type the whole command, starting with `npx github:awcook97/agent-sites-cli`. There is no command named `publish` or `agent-sites` on your PATH.**
+
 ```
 npx github:awcook97/agent-sites-cli publish ./report.html     # prints the link
 npx github:awcook97/agent-sites-cli publish ./report.html     # run again: updates the same site
