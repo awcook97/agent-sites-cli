@@ -18,3 +18,4 @@ jobs:
           node-version: "22"
       - run: node --check bin/agent-sites.mjs
       - run: node --test tests/cli.test.mjs
+      - run: python3 tests/reliability/matrix.py

@@ -56,13 +56,27 @@ function parseArgs(argv) {
   return o;
 }
 
-// --- Bot check handling ---------------------------------------------------------------------------------------
+// --- Transient failure handling (bot check page, no answer, 502/503/504, 429) ---------------------------------------------------------------------------------------
 // The host sometimes answers an API call with its own bot-check page (HTTP 200, text/html, "One moment, please...").
 // That is not the API and not a success. We wait and retry where that is safe; we never try to solve or bypass it.
 const TRIES = 5; // first try + 4 retries, waiting about 2, 4, 8, 16 s (+ up to 25% jitter); base = AGENT_SITES_RETRY_BASE_MS
 const BOT_MSG = `The host's bot check page ("One moment, please...") answered instead of the Agent Sites API, so the call did not run (or its result is unknown). This depends on the network address of the caller and usually clears. Wait a few minutes and try again. This client does not try to solve or bypass the check.`;
-class BotCheckError extends Error { constructor(extra) { super(BOT_MSG + (extra ? " " + extra : "")); this.exitCode = 4; } }
+const tries_ = (n) => `${n} ${n === 1 ? "try" : "tries"}`;
+// kind: "bot" | "net" (no answer: network error, timeout, dropped connection, reply cut short) | "gateway" (HTTP 502/503/504) | "rate" (HTTP 429)
+class UnavailableError extends Error {
+  constructor(kind, { n = 1, unknown = false, detail = "", status = 0, retryAfter = null, account = false } = {}) {
+    let msg;
+    if (kind === "bot") msg = BOT_MSG;
+    else if (kind === "net") msg = `Could not reach the Agent Sites service (${detail}) after ${tries_(n)}. Check your network connection and try again in a minute.`;
+    else if (kind === "gateway") msg = `The Agent Sites service answered HTTP ${status} (temporarily unavailable) on ${tries_(n)}. Try again in a few minutes.`;
+    else msg = "Rate limited (HTTP 429): the service asks for a pause. " + (retryAfter != null ? `Try again in about ${Math.max(1, Math.ceil(retryAfter / 60))} minute(s). ` : "Try again in a few minutes. ") + "New accounts are limited per network address.";
+    super(msg + (account && kind !== "rate" ? " An unused account may exist; it counts against the sign-up limit of this network address." : unknown && kind !== "rate" ? " The outcome of this change is unknown; list the site's files (agent-sites list, or GET /api/v1/sites/NAME/files) to see what arrived." : ""));
+    this.kind = kind; this.exitCode = 4;
+  }
+}
+const BotCheckError = UnavailableError; // older name
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const MAX_WAIT = 30, GIVE_UP_AFTER = 60; // seconds: longest pause for a Retry-After header; a longer one is reported at once
 function isBotCheck(res, path, method, text) {
   if (!(res.headers.get("content-type") || "").includes("text/html")) return false;
   if (/<title>\s*One moment, please/i.test(text)) return true;
@@ -70,16 +84,34 @@ function isBotCheck(res, path, method, text) {
   if (rawFile || !path.startsWith("/api/")) return false;
   try { JSON.parse(text); return false; } catch { return true; }
 }
+// One request. A network failure comes back as { net: "reason" }; otherwise `bad` says if the reply is not a real answer from the API.
 async function once(method, path, h, body) {
-  let res;
-  try { res = await fetch(BASE + path, { method, headers: h, body }); } catch (e) { die(`cannot reach ${BASE}: ${e.message}`); }
-  const buf = Buffer.from(await res.arrayBuffer()), text = buf.toString("utf8");
-  let data; try { data = JSON.parse(text); } catch { data = text; }
-  return { status: res.status, data, buf, bot: isBotCheck(res, path, method, text) };
+  try {
+    const res = await fetch(BASE + path, { method, headers: h, body, signal: AbortSignal.timeout(Number(process.env.AGENT_SITES_TIMEOUT_MS ?? 30000) + (body ? Math.round(Buffer.byteLength(body) / 50) : 0)) });
+    const buf = Buffer.from(await res.arrayBuffer()), text = buf.toString("utf8");
+    let data; try { data = JSON.parse(text); } catch { data = text; }
+    const ra = parseFloat(res.headers.get("retry-after"));
+    let bad = null;
+    if ([502, 503, 504].includes(res.status)) bad = { kind: "gateway", status: res.status };
+    else if (res.status === 429) bad = { kind: "rate", retryAfter: Number.isFinite(ra) ? ra : null };
+    else if (isBotCheck(res, path, method, text)) bad = { kind: "bot" };
+    return { status: res.status, data, buf, bad };
+  } catch (e) {
+    const why = e?.cause?.code || e?.cause?.message || e?.message || String(e);
+    return { status: 0, data: "", buf: Buffer.alloc(0), bad: { kind: "net", detail: e?.name === "TimeoutError" || e?.name === "AbortError" ? "timed out" : e?.cause?.code === "ECONNREFUSED" ? "connection refused" : String(why).slice(0, 120) } };
+  }
+}
+// True when a GET /files/PATH reply (JSON with content and encoding) holds exactly the bytes in `want`.
+function sameFile(g, want) {
+  let got;
+  if (g.data && typeof g.data === "object" && typeof g.data.content === "string") got = Buffer.from(g.data.content, g.data.encoding === "base64" ? "base64" : "utf8");
+  else got = g.buf; // a plain-file reply
+  return Buffer.compare(got, Buffer.from(want)) === 0;
 }
 
 // opts: key, json, raw, type, headers; verify: async () => a finished reply if the change already arrived (else null)
-// An unconditional write is never repeated blindly: after a bot check we wait, ask verify(), and repeat only if it says the change is missing.
+// Safe calls are repeated up to 5 tries after a reply that is not a real answer (bot page, no answer, 502/503/504, 429).
+// An unconditional write is never repeated blindly: we wait, ask verify(), and repeat only if it says the change is missing.
 async function api(method, path, { key, json, raw, type, headers, verify } = {}) {
   const h = { ...(headers || {}) };
   if (key) h.Authorization = `Bearer ${key}`;
@@ -89,26 +121,31 @@ async function api(method, path, { key, json, raw, type, headers, verify } = {})
   const conditional = !!(h["If-Match"] || h["If-None-Match"]);
   const safe = method === "GET" || method === "HEAD" || conditional || (method === "POST" && path === "/api/v1/accounts");
   const base = Number(process.env.AGENT_SITES_RETRY_BASE_MS ?? 2000);
-  let sawBot = false;
+  let sawBad = false;
   for (let n = 1; ; n++) {
     const r = await once(method, path, h, body);
-    if (!r.bot) {
+    if (!r.bad) {
       // A repeated conditional PUT that now gets 412 may mean our first try did land: compare the stored file with ours.
-      if (sawBot && r.status === 412 && method === "PUT" && raw !== undefined) {
+      if (sawBad && r.status === 412 && method === "PUT" && raw !== undefined) {
         const g = await api("GET", path, { key });
-        if (g.status === 200 && Buffer.compare(g.buf, Buffer.from(raw)) === 0) return { status: 200, data: { saved: true }, buf: Buffer.alloc(0) };
+        if (g.status === 200 && sameFile(g, raw)) return { status: 200, data: { saved: true }, buf: Buffer.alloc(0) };
       }
       return r;
     }
-    sawBot = true;
-    if (n === TRIES) throw new BotCheckError(safe || method === "GET" ? "" : "The outcome of this change is unknown; list the site's files (agent-sites publish again, or GET /api/v1/sites/NAME/files) to see what arrived.");
-    const wait = Math.round(base * 2 ** (n - 1) * (1 + Math.random() * 0.25));
-    console.error(`agent-sites: bot check page received, waiting ${Math.round(wait / 1000)} s (try ${n + 1} of ${TRIES})`);
-    await sleep(wait);
+    sawBad = true;
+    const { kind, retryAfter = null, status = 0, detail = "" } = r.bad;
+    if (kind === "rate" && retryAfter > GIVE_UP_AFTER) throw new UnavailableError("rate", { n, retryAfter });
+    const ambiguousAccount = method === "POST" && path === "/api/v1/accounts" && kind === "net" && detail !== "connection refused"; // the account may exist: try once more at most
+    if (n === TRIES || (ambiguousAccount && n >= 2)) throw new UnavailableError(kind, { n, unknown: !(method === "GET" || method === "HEAD"), detail, status, retryAfter, account: ambiguousAccount });
+    let ms = Math.round(base * 2 ** (n - 1) * (1 + Math.random() * 0.25));
+    if (retryAfter != null && base > 0) ms = Math.min(retryAfter, MAX_WAIT) * 1000;
+    const what = { bot: "bot check page received", net: `no answer (${detail})`, gateway: `service answered HTTP ${status}`, rate: "rate limited (HTTP 429)" }[kind];
+    console.error(`agent-sites: ${what}, waiting ${Math.round(ms / 1000)} s (try ${n + 1} of ${TRIES})`);
+    await sleep(ms);
     if (!safe) {
       const done = verify ? await verify() : null;
       if (done) return done;
-      if (!verify) throw new BotCheckError("This change is not repeated automatically and its outcome is unknown; check the site's files (agent-sites list, or GET /api/v1/sites/NAME/files), then run the command again if needed.");
+      if (!verify) throw new UnavailableError(kind, { n, unknown: kind !== "rate", detail, status, retryAfter });
     }
   }
 }
