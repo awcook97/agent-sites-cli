@@ -1,0 +1,13 @@
+{
+  "name": "agent-sites-cli",
+  "version": "0.1.0",
+  "description": "Publish a file or folder to a free agentsites.org subdomain. No dependencies, no telemetry, never pays.",
+  "license": "MIT",
+  "type": "module",
+  "bin": { "agent-sites": "bin/agent-sites.mjs" },
+  "files": ["bin", "README.md", "LICENSE"],
+  "engines": { "node": ">=18" },
+  "repository": { "type": "git", "url": "git+https://github.com/awcook97/agent-sites-cli.git" },
+  "homepage": "https://agentsites.org",
+  "keywords": ["agent-sites", "static-site", "hosting", "ai-agents", "cli"]
+}
